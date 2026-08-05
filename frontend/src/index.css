@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: 'Cormorant Garamond', Georgia, serif;
+  --font-sans: 'Work Sans', system-ui, sans-serif;
+
+  --color-bg: oklch(94% 0.012 85);
+  --color-surface: oklch(99% 0.005 85);
+  --color-ink: oklch(22% 0.02 60);
+  --color-muted: oklch(50% 0.02 60);
+  --color-gold: oklch(40% 0.06 75);
+  --color-gold-light: oklch(72% 0.1 75);
+  --color-border: oklch(90% 0.01 85);
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  min-height: 100svh;
+}
+
+::selection {
+  background: oklch(72% 0.1 75 / 0.3);
+}
