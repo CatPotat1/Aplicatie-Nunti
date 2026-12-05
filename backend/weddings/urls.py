@@ -15,6 +15,12 @@ urlpatterns = [
         name="wedding-photo-status",
     ),
     path(
+        "admin/weddings/<int:wedding_id>/reviews/",
+        views.WeddingReviewsView.as_view(),
+        name="wedding-reviews",
+    ),
+    path("admin/reviews/<int:review_id>/", views.ReviewDetailView.as_view(), name="review-detail"),
+    path(
         "admin/weddings/<int:wedding_id>/zip-imports/",
         views.WeddingZipImportsView.as_view(),
         name="wedding-zip-imports",
@@ -52,6 +58,21 @@ urlpatterns = [
     ),
     # --- Public ---
     path("public/weddings/<slug:slug>/", views.PublicWeddingDetailView.as_view(), name="public-wedding-detail"),
+    path(
+        "public/weddings/<slug:slug>/reviews/",
+        views.PublicReviewCreateView.as_view(),
+        name="public-review-create",
+    ),
+    path(
+        "public/weddings/<slug:slug>/photos/",
+        views.PublicWeddingPhotosView.as_view(),
+        name="public-wedding-photos",
+    ),
+    path(
+        "public/weddings/<slug:slug>/photos/zip/",
+        views.PublicWeddingPhotosZipView.as_view(),
+        name="public-wedding-photos-zip",
+    ),
     path(
         "public/weddings/<slug:slug>/people/<int:person_id>/photos/",
         views.PublicPersonPhotosView.as_view(),

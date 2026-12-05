@@ -1,6 +1,16 @@
 from django.contrib import admin
 
-from .models import Face, Folder, FolderPhoto, Person, PersonPhoto, Photo, Wedding, ZipImportJob
+from .models import (
+    Face,
+    Folder,
+    FolderPhoto,
+    Person,
+    PersonPhoto,
+    Photo,
+    Review,
+    Wedding,
+    ZipImportJob,
+)
 
 
 class PhotoInline(admin.TabularInline):
@@ -56,3 +66,10 @@ class FolderPhotoAdmin(admin.ModelAdmin):
 class ZipImportJobAdmin(admin.ModelAdmin):
     list_display = ("id", "wedding", "original_filename", "status", "processed_images", "total_images", "created_at")
     list_filter = ("status", "wedding")
+
+
+@admin.register(Review)
+class ReviewAdmin(admin.ModelAdmin):
+    list_display = ("id", "wedding", "author_name", "created_at")
+    list_filter = ("wedding",)
+    search_fields = ("author_name", "body")

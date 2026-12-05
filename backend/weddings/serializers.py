@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Folder, Person, Photo, Wedding, ZipImportJob
+from .models import Folder, Person, Photo, Review, Wedding, ZipImportJob
 
 
 def media_url(request, field_file):
@@ -18,15 +18,34 @@ class WeddingSerializer(serializers.ModelSerializer):
     people_count = serializers.IntegerField(read_only=True)
     cover_photo_url = serializers.SerializerMethodField()
     public_path = serializers.SerializerMethodField()
+    owner_name = serializers.CharField(source="owner.display_name", read_only=True, default=None)
 
     class Meta:
         model = Wedding
         fields = [
             "id", "slug", "title", "photographer_name", "photographer_url",
             "wedding_date", "cover_photo", "cover_photo_url", "public_path",
-            "created_at", "photos_count", "people_count",
+            "owner", "owner_name",
+            "landing_tab", "expires_at", "created_at", "photos_count", "people_count",
         ]
         read_only_fields = ["id", "slug", "created_at"]
+
+    def validate_owner(self, value):
+        """Reassigning a gallery is the owner's call alone — a photographer
+        could otherwise hand their own gallery to someone else, or grab one."""
+        self._require_superadmin("Doar administratorul poate schimba fotograful.")
+        return value
+
+    def validate_expires_at(self, value):
+        """How long a gallery stays online is a commercial decision, so it sits
+        with the studio owner rather than the photographer delivering it."""
+        self._require_superadmin("Doar administratorul poate schimba data de expirare.")
+        return value
+
+    def _require_superadmin(self, message):
+        request = self.context.get("request")
+        if request and not getattr(request.user, "is_superadmin", False):
+            raise serializers.ValidationError(message)
 
     def get_cover_photo_url(self, obj):
         request = self.context.get("request")
@@ -71,17 +90,31 @@ class PhotoSerializer(serializers.ModelSerializer):
 class PersonSerializer(serializers.ModelSerializer):
     cover_image_url = serializers.SerializerMethodField()
     photos_count = serializers.SerializerMethodField()
+    # Which photo the displayed crop was taken from, so the admin UI can mark
+    # it as selected in the person's photo grid.
+    cover_photo_id = serializers.IntegerField(source="representative_face.photo_id", read_only=True)
 
     class Meta:
         model = Person
-        fields = ["id", "wedding", "order", "is_manual", "cover_image_url", "photos_count"]
+        fields = [
+            "id", "wedding", "name", "order", "is_manual", "cover_image_url",
+            "cover_photo_id", "representative_locked",
+            "photos_count", "quality_score", "auto_hidden", "visibility",
+        ]
+        read_only_fields = [
+            "id", "wedding", "is_manual", "quality_score", "auto_hidden",
+            "representative_locked",
+        ]
 
     def get_cover_image_url(self, obj):
         field = obj.cover_image_field()
         return media_url(self.context.get("request"), field) if field else None
 
     def get_photos_count(self, obj):
-        return obj.person_photos.count()
+        # Prefer the annotation when the queryset provides it — falling back to
+        # a per-object count would be an N+1 across a gallery full of people.
+        annotated = getattr(obj, "photo_total", None)
+        return annotated if annotated is not None else obj.person_photos.count()
 
 
 class FolderSerializer(serializers.ModelSerializer):
@@ -90,8 +123,11 @@ class FolderSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Folder
-        fields = ["id", "wedding", "title", "order", "cover_photo", "cover_photo_url", "photos_count"]
-        read_only_fields = ["id", "wedding"]
+        fields = [
+            "id", "wedding", "title", "kind", "order",
+            "cover_photo", "cover_photo_url", "photos_count",
+        ]
+        read_only_fields = ["id", "wedding", "kind"]
 
     def validate_cover_photo(self, value):
         if value is not None and self.instance is not None and value.wedding_id != self.instance.wedding_id:
@@ -110,6 +146,25 @@ class FolderSerializer(serializers.ModelSerializer):
 
     def get_photos_count(self, obj):
         return obj.folder_photos.count()
+
+
+class ReviewSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Review
+        fields = ["id", "author_name", "social_url", "body", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+    def validate_author_name(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Spune-ne cum te cheamă.")
+        return value
+
+    def validate_body(self, value):
+        value = value.strip()
+        if len(value) < 10:
+            raise serializers.ValidationError("Scrie câteva cuvinte în plus (minim 10 caractere).")
+        return value
 
 
 class ZipImportJobSerializer(serializers.ModelSerializer):

@@ -16,6 +16,27 @@ export function AuthProvider({ children }) {
       .finally(() => setLoading(false))
   }, [])
 
+  // The account's billing state changes underneath the app — a gallery is
+  // created and a credit is spent, or the administrator grants a subscription
+  // in another tab — so pages that care re-read it instead of trusting the
+  // copy fetched at login.
+  const refreshUser = useCallback(async () => {
+    try {
+      const data = await api.get('/api/auth/me/')
+      setUser(data)
+      return data
+    } catch {
+      return null
+    }
+  }, [])
+
+  // Merges a change we already know the server accepted (or are about to ask
+  // it to accept) into the account in memory, instead of re-fetching /me for
+  // one field.
+  const updateUser = useCallback((patch) => {
+    setUser((current) => (current ? { ...current, ...patch } : current))
+  }, [])
+
   const login = useCallback(async (email, password) => {
     await api.ensureCsrf()
     const data = await api.post('/api/auth/login/', { email, password })
@@ -33,7 +54,7 @@ export function AuthProvider({ children }) {
   }, [])
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout }}>
+    <AuthContext.Provider value={{ user, loading, login, logout, refreshUser, updateUser }}>
       {children}
     </AuthContext.Provider>
   )

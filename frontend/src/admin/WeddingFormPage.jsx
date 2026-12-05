@@ -6,8 +6,16 @@ import WeddingSubNav from './WeddingSubNav'
 import PhotoDropzone from './PhotoDropzone'
 import PhotoGrid from './PhotoGrid'
 import ProgressBar from './ProgressBar'
+import { useAuth } from './AuthContext'
 
-const emptyForm = { title: '', photographer_name: '', photographer_url: '', wedding_date: '' }
+const emptyForm = {
+  title: '',
+  photographer_name: '',
+  photographer_url: '',
+  wedding_date: '',
+  expires_at: '',
+  owner: null,
+}
 
 // While photos are still processing (or a zip is still being extracted), the
 // admin gets a live counter from two cheap endpoints instead of re-fetching
@@ -23,6 +31,9 @@ export default function WeddingFormPage({ mode }) {
   const navigate = useNavigate()
   const isEdit = mode === 'edit'
 
+  const { user, refreshUser } = useAuth()
+  const isSuperadmin = user?.role === 'superadmin'
+  const [accounts, setAccounts] = useState([])
   const [wedding, setWedding] = useState(null)
   const [form, setForm] = useState(emptyForm)
   const [pendingFiles, setPendingFiles] = useState([])
@@ -46,10 +57,15 @@ export default function WeddingFormPage({ mode }) {
         photographer_name: data.photographer_name,
         photographer_url: data.photographer_url || '',
         wedding_date: data.wedding_date || '',
+        expires_at: data.expires_at || '',
+        owner: data.owner ?? null,
       })
     })
     loadPhotos()
     startPolling()
+    if (isSuperadmin) {
+      api.get('/api/auth/photographers/').then(setAccounts).catch(() => {})
+    }
     return () => clearTimeout(pollTimer.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, isEdit])
@@ -126,6 +142,9 @@ export default function WeddingFormPage({ mode }) {
         const created = await uploadWithProgress('/api/admin/weddings/', fd, {
           onProgress: setUploadProgress,
         })
+        // A gallery just cost the account one of its available weddings, so
+        // the counter in the rest of the panel is now one behind.
+        refreshUser()
         navigate(`/studio/nunti/${created.id}`)
       } else {
         await api.patch(`/api/admin/weddings/${id}/`, {
@@ -133,11 +152,21 @@ export default function WeddingFormPage({ mode }) {
           photographer_name: form.photographer_name,
           photographer_url: form.photographer_url,
           wedding_date: form.wedding_date || null,
+          // Only the owner may reassign a gallery, so photographers never send it.
+          ...(isSuperadmin ? { owner: form.owner, expires_at: form.expires_at || null } : {}),
         })
         setSavedMsg('Salvat.')
         setTimeout(() => setSavedMsg(''), 2000)
       }
     } catch (err) {
+      // 402: the allowance ran out between opening the form and submitting it
+      // (another tab, or an expiry). The paywall page explains it far better
+      // than an error line above a form they can no longer submit.
+      if (err.status === 402) {
+        await refreshUser()
+        navigate('/studio/plata', { state: { blocked: true } })
+        return
+      }
       setError(err.message)
     } finally {
       setSaving(false)
@@ -165,6 +194,27 @@ export default function WeddingFormPage({ mode }) {
     }
   }
 
+  async function handleDeleteWedding() {
+    const expected = wedding?.title || ''
+    const typed = prompt(
+      `Ștergi definitiv galeria „${expected}”?
+
+Se pierd toate pozele, persoanele și folderele — nu se poate anula.
+Scrie titlul galeriei ca să confirmi:`,
+    )
+    if (typed === null) return
+    if (typed.trim() !== expected.trim()) {
+      setError('Titlul nu corespunde — galeria nu a fost ștearsă.')
+      return
+    }
+    try {
+      await api.del(`/api/admin/weddings/${id}/`)
+      navigate('/studio/nunti')
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
   async function handleSetCover(photoId) {
     const updated = await api.patch(`/api/admin/weddings/${id}/`, { cover_photo: photoId })
     setWedding(updated)
@@ -173,12 +223,12 @@ export default function WeddingFormPage({ mode }) {
   const activeZipJobs = zipJobs.filter((j) => j.status === 'pending' || j.status === 'processing')
 
   return (
-    <div className="min-h-screen bg-bg px-8 py-11 font-sans text-ink md:px-14">
+    <div className="min-h-screen bg-bg px-4 py-8 font-sans text-ink sm:px-8 md:px-14 md:py-11">
       <div className="mx-auto max-w-4xl">
-        <AdminTopBar label="Panou admin" title={isEdit ? wedding?.title || '...' : 'Nuntă nouă'} />
+        <AdminTopBar title={isEdit ? wedding?.title || '...' : 'Nuntă nouă'} />
         {isEdit && wedding && <WeddingSubNav weddingId={id} slug={wedding.slug} />}
 
-        {error && <p className="mb-4 text-sm text-red-700">{error}</p>}
+        {error && <p className="mb-4 text-sm text-danger">{error}</p>}
         {savedMsg && <p className="mb-4 text-sm text-gold">{savedMsg}</p>}
 
         <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-14 md:grid-cols-[360px_1fr]">
@@ -223,13 +273,61 @@ export default function WeddingFormPage({ mode }) {
                 className="rounded-md border border-border bg-surface px-3.5 py-3 text-sm outline-none focus:border-gold"
               />
             </label>
+            {isSuperadmin && (
+            <label className="flex flex-col gap-2">
+              <span className="text-xs text-muted">Galeria expiră la</span>
+              <input
+                type="date"
+                value={form.expires_at || ''}
+                onChange={(e) => updateField('expires_at', e.target.value)}
+                className="rounded-md border border-border bg-surface px-3.5 py-3 text-sm outline-none focus:border-gold"
+              />
+              <span className="text-[12px] text-muted">
+                După această dată invitații nu mai pot deschide galeria. Pozele rămân salvate — poți
+                oricând prelungi sau șterge data. Implicit, un an de la creare.
+              </span>
+            </label>
+            )}
+
+            {isEdit && isSuperadmin && (
+              <label className="flex flex-col gap-2">
+                <span className="text-xs text-muted">Fotograf responsabil</span>
+                <select
+                  value={form.owner ?? ''}
+                  onChange={(e) => updateField('owner', e.target.value ? Number(e.target.value) : null)}
+                  className="rounded-md border border-border bg-surface px-3.5 py-3 text-sm outline-none focus:border-gold"
+                >
+                  <option value="">— neatribuită (doar tu o vezi) —</option>
+                  {accounts.map((account) => (
+                    <option key={account.id} value={account.id}>
+                      {account.full_name || account.email}
+                      {account.role === 'superadmin' ? ' (administrator)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[12px] text-muted">
+                  Fotograful atribuit vede și editează această galerie din contul lui.
+                </span>
+              </label>
+            )}
+
             <button
               type="submit"
               disabled={saving}
-              className="mt-2 rounded-md bg-ink py-3 text-sm text-white disabled:opacity-60"
+              className="mt-2 rounded-md bg-ink py-3 text-sm text-on-ink disabled:opacity-60"
             >
               {saving ? 'Se salvează...' : 'Salvează nunta'}
             </button>
+
+            {isEdit && isSuperadmin && (
+              <button
+                type="button"
+                onClick={handleDeleteWedding}
+                className="mt-2 rounded-md border border-danger/40 py-2.5 text-sm text-danger hover:bg-danger/5"
+              >
+                Șterge galeria
+              </button>
+            )}
           </div>
 
           <div className="flex flex-col gap-4">

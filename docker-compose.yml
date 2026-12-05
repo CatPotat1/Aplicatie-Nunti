@@ -50,7 +50,7 @@ services:
   worker:
     build: ./backend
     restart: unless-stopped
-    command: celery -A config worker -l info --concurrency=2
+    command: sh -c "celery -A config worker -l info --concurrency=${CELERY_CONCURRENCY:-8}"
     environment:
       WARMUP_FACE_MODEL: "1"
     env_file: .env

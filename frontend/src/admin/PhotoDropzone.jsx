@@ -24,8 +24,8 @@ export default function PhotoDropzone({ onFiles, uploading }) {
     >
       <input {...getInputProps()} />
       <svg width="30" height="30" viewBox="0 0 24 24" fill="none">
-        <path d="M12 16V4M12 4L7 9M12 4l5 5" stroke="oklch(55% 0.02 60)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" stroke="oklch(55% 0.02 60)" strokeWidth="1.4" strokeLinecap="round" />
+        <path d="M12 16V4M12 4L7 9M12 4l5 5" stroke="var(--color-muted)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" stroke="var(--color-muted)" strokeWidth="1.4" strokeLinecap="round" />
       </svg>
       <p className="text-[13.5px] text-muted">
         {uploading

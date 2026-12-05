@@ -1,7 +1,8 @@
+import { Link } from 'react-router-dom'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 
-export default function PersonTile({ person, onDelete }) {
+export default function PersonTile({ person, weddingId, onDelete }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: person.id,
   })
@@ -12,13 +13,27 @@ export default function PersonTile({ person, onDelete }) {
     opacity: isDragging ? 0.5 : 1,
   }
 
+  const hidden =
+    person.visibility === 'hidden' || (person.visibility === 'auto' && person.auto_hidden)
+
   return (
     <div ref={setNodeRef} style={style} className="group flex flex-col items-center gap-2.5">
       <div className="relative w-full">
-        <div
-          className="aspect-square w-full rounded-full bg-cover bg-center"
-          style={{ backgroundImage: `url(${person.cover_image_url})`, backgroundColor: 'var(--color-border)' }}
-        />
+        <Link
+          to={`/studio/nunti/${weddingId}/persoane/${person.id}`}
+          className="block"
+          aria-label={`Vezi pozele cu ${person.name || 'această persoană'}`}
+        >
+          <div
+            className={`aspect-square w-full rounded-full bg-cover bg-center transition-transform hover:scale-[1.03] ${
+              hidden ? 'opacity-45' : ''
+            }`}
+            style={{
+              backgroundImage: `url(${person.cover_image_url})`,
+              backgroundColor: 'var(--color-border)',
+            }}
+          />
+        </Link>
         <button
           type="button"
           {...attributes}
@@ -42,11 +57,14 @@ export default function PersonTile({ person, onDelete }) {
           aria-label="Șterge persoana"
         >
           <svg width="9" height="9" viewBox="0 0 24 24" fill="none">
-            <path d="M5 5l14 14M19 5L5 19" stroke="#fff" strokeWidth="2.4" strokeLinecap="round" />
+            <path d="M5 5l14 14M19 5L5 19" stroke="var(--color-on-ink)" strokeWidth="2.4" strokeLinecap="round" />
           </svg>
         </button>
       </div>
-      <div className="text-[12.5px] text-ink/80">{person.photos_count} poze</div>
+      <div className="text-center text-[12.5px] leading-tight text-ink/80">
+        {person.name && <div className="truncate font-medium">{person.name}</div>}
+        <div>{person.photos_count} poze</div>
+      </div>
     </div>
   )
 }

@@ -11,6 +11,44 @@
   --color-gold: oklch(40% 0.06 75);
   --color-gold-light: oklch(72% 0.1 75);
   --color-border: oklch(90% 0.01 85);
+
+  /* Text sitting on a solid `bg-ink` or `bg-gold` fill. It can't be a literal
+     white: `ink` is near-black in the light theme and near-white in the dark
+     one, so a fixed white turns those buttons into blank rectangles the moment
+     the theme flips. Overlays *on photos* keep plain white — a photo is dark
+     under the scrim in either theme. */
+  --color-on-ink: oklch(99% 0.005 85);
+
+  /* Destructive actions. Tailwind's red-700 is legible on the warm off-white
+     but drops to roughly 3:1 on the dark background. */
+  --color-danger: oklch(48% 0.18 27);
+}
+
+/* --- Dark theme -----------------------------------------------------------
+   Only the panel opts in: `data-theme` is set on <html> while a /studio route
+   is open (see admin/ThemeContext.jsx) and removed everywhere else, so the
+   public gallery keeps the warm palette from the design brief no matter what
+   the photographer picked for their own panel.
+
+   The roles swap rather than the hues: the same warm axis, mirrored. `gold` is
+   the one that can't simply invert — at 40% lightness it's a link colour on
+   paper and near-invisible on charcoal, so the dark theme lifts it. */
+:root {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-bg: oklch(19% 0.012 70);
+  --color-surface: oklch(24% 0.012 70);
+  --color-ink: oklch(93% 0.012 85);
+  --color-muted: oklch(69% 0.015 75);
+  --color-gold: oklch(79% 0.09 78);
+  --color-gold-light: oklch(86% 0.07 78);
+  --color-border: oklch(33% 0.012 70);
+  --color-on-ink: oklch(17% 0.015 70);
+  --color-danger: oklch(70% 0.16 25);
 }
 
 body {
@@ -26,5 +64,27 @@ body {
 }
 
 ::selection {
-  background: oklch(72% 0.1 75 / 0.3);
+  background: color-mix(in oklab, var(--color-gold-light) 30%, transparent);
+}
+
+/* Each photo fades in as you move through the gallery, so pressing next reads
+   as a change rather than an abrupt swap. */
+@keyframes photo-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-photo-in {
+  animation: photo-in 220ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-photo-in {
+    animation: none;
+  }
 }

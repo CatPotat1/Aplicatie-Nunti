@@ -6,6 +6,7 @@ import { api } from '../lib/api'
 import AdminTopBar from './AdminTopBar'
 import WeddingSubNav from './WeddingSubNav'
 import FolderPhotoTile from './FolderPhotoTile'
+import AddPhotosToFolderModal from './AddPhotosToFolderModal'
 
 export default function FolderDetailPage() {
   const { id, folderId } = useParams()
@@ -13,6 +14,7 @@ export default function FolderDetailPage() {
   const [folder, setFolder] = useState(null)
   const [photos, setPhotos] = useState([])
   const [error, setError] = useState('')
+  const [adding, setAdding] = useState(false)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
 
   useEffect(() => {
@@ -59,23 +61,45 @@ export default function FolderDetailPage() {
   }
 
   return (
-    <div className="min-h-screen bg-bg px-8 py-11 font-sans text-ink md:px-14">
+    <div className="min-h-screen bg-bg px-4 py-8 font-sans text-ink sm:px-8 md:px-14 md:py-11">
       <div className="mx-auto max-w-5xl">
         <AdminTopBar
           label={`Foldere · ${wedding?.title || ''}`}
           title={folder?.title || '...'}
           actions={
-            <Link to={`/studio/nunti/${id}/foldere`} className="text-sm text-muted hover:text-ink">
-              ← Toate folderele
-            </Link>
+            <>
+              <button
+                type="button"
+                onClick={() => setAdding(true)}
+                className="rounded-md bg-ink px-5 py-2.5 text-sm text-on-ink hover:opacity-90"
+              >
+                + Adaugă poze
+              </button>
+              <Link to={`/studio/nunti/${id}/foldere`} className="text-sm text-muted hover:text-ink">
+                ← Toate folderele
+              </Link>
+            </>
           }
         />
         {wedding && <WeddingSubNav weddingId={id} slug={wedding.slug} />}
 
-        {error && <p className="mb-4 text-sm text-red-700">{error}</p>}
+        {error && <p className="mb-4 text-sm text-danger">{error}</p>}
+        {adding && (
+          <AddPhotosToFolderModal
+            weddingId={id}
+            folderId={folderId}
+            existingIds={photos.map((p) => p.id)}
+            onClose={() => setAdding(false)}
+            onAdded={() => {
+              setAdding(false)
+              loadPhotos()
+            }}
+          />
+        )}
+
         {photos.length === 0 && (
           <p className="text-sm text-muted">
-            Niciun poză în acest folder încă — adaugă poze din tab-ul „Toate pozele”.
+            Nicio poză în acest folder încă — apasă „+ Adaugă poze”.
           </p>
         )}
         {photos.length > 0 && (

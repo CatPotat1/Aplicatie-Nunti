@@ -1,37 +1,122 @@
 import logging
-import zipfile
 from io import BytesIO
 
 import cv2
 import numpy as np
+import redis
 from celery import shared_task
+from django.conf import settings
 from django.core.files.base import ContentFile
-from django.db import transaction
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import OperationalError, transaction
 from PIL import Image, ImageOps
 
-from .clustering import assign_face_to_person
-from .face_engine import detect_faces, square_crop
+from .clustering import WeddingClusterer, refresh_people_visibility
+from .face_engine import detect_faces, measure_face, square_crop
 from .models import Face, PersonPhoto, Photo, Wedding, ZipImportJob
-from .utils import is_image_filename
+from .utils import Archive
 
 logger = logging.getLogger(__name__)
 
 THUMBNAIL_MAX_SIDE = 1600
 CROP_SIZE = 320
 ZIP_PROGRESS_SAVE_EVERY = 20
-MAX_ZIP_EXTRACT_IMAGES = 5000  # safety net against pathological/zip-bomb archives
+MAX_ARCHIVE_IMAGES = 20000
+CLUSTER_BATCH_SIZE = 500
+
+# EXIF orientation values that swap width and height.
+_EXIF_ORIENTATION_TAG = 0x0112
+_EXIF_SWAPPED_ORIENTATIONS = {5, 6, 7, 8}
 
 
-def _load_normalized_rgb(path):
-    """Opens the image, applies EXIF orientation, returns a plain RGB PIL image.
+class _LockBusy(Exception):
+    """Another worker is already clustering this wedding."""
 
-    Both the thumbnail and the face-detection array are derived from this
-    same normalized image so bounding boxes/crops stay consistent with what
-    gets displayed.
+
+_redis_client = None
+
+
+def _redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+    return _redis_client
+
+
+def schedule_clustering(wedding_id, delay=5):
+    """Queues one clustering pass for a wedding, at most.
+
+    Clustering is sequential per wedding, so firing a task per processed photo
+    just produces a queue full of tasks that immediately bounce off the lock —
+    with a 1400-photo import that storm starved the pool that was supposed to
+    be detecting faces. A short-lived Redis flag collapses them into a single
+    scheduled pass, which picks up every face pending at the time it runs.
+    """
+    try:
+        acquired = _redis().set(f"cluster-scheduled:{wedding_id}", "1", nx=True, ex=600)
+    except redis.RedisError:
+        acquired = True  # never lose clustering because the flag store hiccuped
+    if acquired:
+        cluster_pending_faces.apply_async((wedding_id,), countdown=delay)
+
+
+def _clear_clustering_flag(wedding_id):
+    try:
+        _redis().delete(f"cluster-scheduled:{wedding_id}")
+    except redis.RedisError:
+        pass
+
+
+def _original_dimensions(path):
+    """True pixel size of the file, read from the header only.
+
+    PIL is lazy about decoding, so opening and reading `.size` costs nothing;
+    we just have to apply EXIF orientation ourselves rather than calling
+    `exif_transpose`, which would decode the whole image.
     """
     with Image.open(path) as img:
+        width, height = img.size
+        try:
+            orientation = img.getexif().get(_EXIF_ORIENTATION_TAG)
+        except Exception:
+            orientation = None
+    if orientation in _EXIF_SWAPPED_ORIENTATIONS:
+        return height, width
+    return width, height
+
+
+def _load_working_image(path, max_side):
+    """Decodes the photo down to a working size, cheaply.
+
+    Originals off a modern camera are ~21 MP, but detection runs at 640×640
+    and the stored crops are 320px, so decoding every pixel is wasted work.
+    `Image.draft()` lets libjpeg decimate in the DCT domain while decoding —
+    several times faster and a fraction of the memory.
+
+    The requested draft size has to keep the image's aspect ratio: PIL only
+    applies a reduction if *both* dimensions stay at or above what was asked
+    for, so passing a square target silently does nothing on a landscape
+    photo (5229x3922 would need height >= 2560 to allow the 1/2 scale).
+    """
+    with Image.open(path) as img:
+        width, height = img.size
+        scale = max_side / max(width, height, 1)
+        if scale < 1:
+            try:
+                img.draft("RGB", (max(int(width * scale), 1), max(int(height * scale), 1)))
+            except Exception:
+                pass  # draft is a JPEG-only optimisation; other formats decode normally
+
         img = ImageOps.exif_transpose(img)
-        return img.convert("RGB")
+        img = img.convert("RGB")
+
+        # draft lands on a power-of-two reduction, so the result is usually a
+        # little above the target. Only pay for a resample when it's far over —
+        # detection rescales to 640 internally anyway, and this size only needs
+        # to be good enough for the stored face crops.
+        if max(img.size) > max_side * 1.2:
+            img.thumbnail((max_side, max_side), Image.BILINEAR)
+        return img
 
 
 def _encode_jpeg_rgb(rgb_array, quality=88):
@@ -40,69 +125,70 @@ def _encode_jpeg_rgb(rgb_array, quality=88):
     return buf.getvalue()
 
 
-def _blur_score(crop_bgr):
-    """Laplacian variance of the crop — low values mean a blurry/out-of-focus
-    face, used to avoid seeding a new Person from a low-quality detection."""
-    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-
 @shared_task(bind=True, max_retries=3, default_retry_delay=15)
 def process_photo(self, photo_id):
+    """Detects and embeds every face in one photo.
+
+    Deliberately does *not* assign faces to people: that step has to be
+    serialised per wedding, and doing it here would make every worker queue up
+    behind the same row lock. Faces are stored unassigned and picked up by
+    `cluster_pending_faces`, so detection scales with worker count.
+    """
     try:
         photo = Photo.objects.select_related("wedding").get(id=photo_id)
     except Photo.DoesNotExist:
         return
 
     try:
-        rgb_image = _load_normalized_rgb(photo.image.path)
-        photo.width, photo.height = rgb_image.size
+        original_width, original_height = _original_dimensions(photo.image.path)
+        working = _load_working_image(photo.image.path, settings.FACE_WORKING_MAX_SIDE)
 
-        thumb = rgb_image.copy()
+        photo.width, photo.height = original_width, original_height
+
+        thumb = working.copy()
         thumb.thumbnail((THUMBNAIL_MAX_SIDE, THUMBNAIL_MAX_SIDE))
         photo.thumbnail.save(
             "thumb.jpg", ContentFile(_encode_jpeg_rgb(np.array(thumb))), save=False
         )
         photo.save(update_fields=["thumbnail", "width", "height"])
 
-        rgb_array = np.array(rgb_image)
-        bgr_array = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
+        working_array = np.array(working)
+        bgr_array = cv2.cvtColor(working_array, cv2.COLOR_RGB2BGR)
+        del working, working_array
+
+        # Bounding boxes are detected in working-image space but stored in
+        # original-image coordinates, so downstream pixel thresholds and any
+        # future overlay on the full-size photo stay meaningful.
+        scale = original_width / bgr_array.shape[1] if bgr_array.shape[1] else 1.0
 
         faces = detect_faces(bgr_array)
-        for f in faces:
-            crop_bgr = square_crop(bgr_array, f.bbox, target_size=CROP_SIZE)
+        for detected in faces:
+            metrics = measure_face(detected, bgr_array)
+            crop_bgr = square_crop(bgr_array, detected.bbox, target_size=CROP_SIZE)
             crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
 
             face = Face(
                 photo=photo,
                 wedding=photo.wedding,
                 bbox={
-                    "x1": float(f.bbox[0]),
-                    "y1": float(f.bbox[1]),
-                    "x2": float(f.bbox[2]),
-                    "y2": float(f.bbox[3]),
+                    "x1": float(detected.bbox[0]) * scale,
+                    "y1": float(detected.bbox[1]) * scale,
+                    "x2": float(detected.bbox[2]) * scale,
+                    "y2": float(detected.bbox[3]) * scale,
                 },
-                embedding=f.normed_embedding.tolist(),
-                detection_score=float(f.det_score),
-                blur_score=_blur_score(crop_bgr),
+                embedding=detected.normed_embedding.tolist(),
+                detection_score=float(detected.det_score),
+                **metrics,
             )
             face.crop_image.save("crop.jpg", ContentFile(_encode_jpeg_rgb(crop_rgb)), save=False)
             face.save()
 
-            with transaction.atomic():
-                # Serialize cluster assignment per wedding; other weddings
-                # keep processing in parallel on other workers.
-                Wedding.objects.select_for_update().get(id=photo.wedding_id)
-                person = assign_face_to_person(face, photo.wedding_id)
-                # A low-quality detection that doesn't match anyone existing
-                # (blurry / tiny / low-confidence) is left unassigned rather
-                # than spawning a new Person tile — see clustering.py.
-                if person is not None:
-                    PersonPhoto.objects.get_or_create(person=person, photo=photo)
-
         photo.processing_status = Photo.STATUS_DONE
         photo.processing_error = ""
         photo.save(update_fields=["processing_status", "processing_error"])
+
+        if faces:
+            schedule_clustering(photo.wedding_id)
     except Exception as exc:
         logger.exception("Failed to process photo %s (attempt %s)", photo_id, self.request.retries)
         if self.request.retries < self.max_retries:
@@ -114,12 +200,61 @@ def process_photo(self, photo_id):
         )
 
 
+@shared_task(bind=True, max_retries=60, default_retry_delay=15)
+def cluster_pending_faces(self, wedding_id):
+    """Assigns detected faces to people, one wedding at a time.
+
+    Clustering is inherently sequential — each face may create a person the
+    next face then matches against — so it runs under the wedding row lock,
+    away from the detection tasks, which stay fully parallel.
+
+    Work is done in bounded batches so neither the lock nor the transaction is
+    held for long, then rescheduled while anything is still pending.
+    """
+    _clear_clustering_flag(wedding_id)
+
+    try:
+        with transaction.atomic():
+            try:
+                Wedding.objects.select_for_update(nowait=True).get(id=wedding_id)
+            except OperationalError:
+                raise _LockBusy
+            except Wedding.DoesNotExist:
+                return
+
+            pending = list(
+                Face.objects.filter(wedding_id=wedding_id, clustered=False)
+                .order_by("id")[:CLUSTER_BATCH_SIZE]
+            )
+            if not pending:
+                return
+
+            clusterer = WeddingClusterer(wedding_id)
+            touched = set()
+            for face in pending:
+                person = clusterer.assign(face)
+                if person is not None:
+                    touched.add(person.id)
+            clusterer.flush()
+
+            refresh_people_visibility(wedding_id, touched)
+    except _LockBusy:
+        # Someone else is mid-pass. They re-check for pending faces before
+        # finishing, so ours will be picked up; retrying is just a safety net.
+        raise self.retry()
+
+    if Face.objects.filter(wedding_id=wedding_id, clustered=False).exists():
+        schedule_clustering(wedding_id, delay=1)
+
+
 @shared_task(bind=True, max_retries=1)
 def import_zip_job(self, job_id):
-    """Extracts a .zip archive into Photo rows, one entry at a time (memory
-    stays flat regardless of archive size — this is the path used for
-    hundreds/thousands of photos), queuing process_photo for each as it goes
-    so face detection starts well before extraction finishes."""
+    """Extracts an uploaded archive into Photo rows.
+
+    Entries are streamed one at a time so memory stays flat no matter how big
+    the archive is, and each photo is queued for face detection as soon as it
+    lands — extraction and processing overlap instead of running back to back.
+    """
     try:
         job = ZipImportJob.objects.select_related("wedding").get(id=job_id)
     except ZipImportJob.DoesNotExist:
@@ -130,32 +265,33 @@ def import_zip_job(self, job_id):
 
     try:
         wedding = job.wedding
-        with zipfile.ZipFile(job.zip_file.path) as zf:
-            valid_entries = [
-                info
-                for info in zf.infolist()
-                if not info.is_dir() and info.file_size > 0 and is_image_filename(info.filename.rsplit("/", 1)[-1])
-            ][:MAX_ZIP_EXTRACT_IMAGES]
-            job.total_images = len(valid_entries)
+        with Archive(job.zip_file.path) as archive:
+            entries = archive.image_entries(limit=MAX_ARCHIVE_IMAGES)
+            job.total_images = len(entries)
             job.save(update_fields=["total_images"])
 
-            for i, info in enumerate(valid_entries, start=1):
-                filename = info.filename.rsplit("/", 1)[-1]
-                photo = Photo.objects.create(
-                    wedding=wedding, image=ContentFile(zf.read(info), name=filename)
-                )
+            queued = []
+            for index, entry in enumerate(entries, start=1):
+                with entry.open() as source:
+                    photo = Photo.objects.create(
+                        wedding=wedding,
+                        image=SimpleUploadedFile(entry.name, source.read()),
+                    )
                 if not wedding.cover_photo_id:
                     wedding.cover_photo = photo
                     wedding.save(update_fields=["cover_photo"])
-                process_photo.delay(photo.id)
 
-                if i % ZIP_PROGRESS_SAVE_EVERY == 0 or i == len(valid_entries):
-                    ZipImportJob.objects.filter(id=job.id).update(processed_images=i)
+                queued.append(photo.id)
+                if len(queued) >= ZIP_PROGRESS_SAVE_EVERY or index == len(entries):
+                    for photo_id in queued:
+                        process_photo.delay(photo_id)
+                    queued = []
+                    ZipImportJob.objects.filter(id=job.id).update(processed_images=index)
 
         job.status = ZipImportJob.STATUS_DONE
         job.save(update_fields=["status"])
     except Exception as exc:
-        logger.exception("Failed to import zip job %s", job_id)
+        logger.exception("Failed to import archive job %s", job_id)
         ZipImportJob.objects.filter(id=job_id).update(
             status=ZipImportJob.STATUS_FAILED, error=str(exc)[:2000]
         )

@@ -1,8 +1,50 @@
 .env
+.env.*
+!.env.example
+
+# Local event media and archives
 *.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
 *.png
 *.jpg
 *.jpeg
+*.webp
+*.gif
+*.heic
+*.heif
+*.tif
+*.tiff
+*.bmp
+*.mp4
+*.mov
+*.mkv
+*.cr2
+*.nef
+*.arw
+*.dng
+*.csv
+*.jsonl
+*.ndjson
+*.parquet
+
+# Local data directories
+/data/
+/datasets/
+/uploads/
+/photos/
+/media/
+
+# Private project material and local assistant state
+/.claude/
+/Galerie Nunta (standalone).html
+/brief-design-nunti.md
+/task-app-nunti.md
+/docs/HANDOFF.md
+/frontend/README.md
 
 # Python
 __pycache__/
@@ -15,6 +57,9 @@ venv/
 backend/media/
 backend/staticfiles/
 backend/db.sqlite3
+*.sqlite
+*.sqlite3
+*.db
 
 # Node
 frontend/node_modules/

@@ -1,13 +1,19 @@
 import io
+from datetime import timedelta
+import tarfile
 import tempfile
 import zipfile
 
+import numpy as np
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from django.urls import reverse
 
 from accounts.models import AdminUser
-from .models import Folder, FolderPhoto, Person, Photo, Wedding, ZipImportJob
+from .clustering import clears_new_person_bar, refresh_people_visibility
+from .face_engine import frontality_score, relative_size_score, truncation_score
+from .models import Face, Folder, FolderPhoto, Person, PersonPhoto, Photo, Review, Wedding, ZipImportJob
 from .tasks import import_zip_job
 
 
@@ -54,7 +60,10 @@ class WeddingModelTests(TestCase):
 
         self.assertEqual(w1.people.count(), 1)
         self.assertEqual(w2.people.count(), 1)
-        self.assertEqual(w2.folders.count(), 0)
+        # Both galleries get an automatic Highlights folder; only w1 has a
+        # folder the photographer created.
+        self.assertEqual(w2.folders.filter(kind=Folder.KIND_NORMAL).count(), 0)
+        self.assertEqual(w1.folders.filter(kind=Folder.KIND_NORMAL).count(), 1)
 
 
 class AuthenticatedAdminApiTests(TestCase):
@@ -172,6 +181,436 @@ class ZipDownloadTests(TestCase):
         self.assertEqual(len(zf.namelist()), 2)
 
 
+class FaceQualitySignalTests(TestCase):
+    """The signals that keep blurry/profile/clipped faces out of the public
+    gallery — see weddings/face_engine.py."""
+
+    def test_frontality_is_high_for_symmetric_keypoints(self):
+        # Nose equidistant from both eyes = looking at the camera.
+        kps = np.array([[40.0, 50.0], [80.0, 50.0], [60.0, 70.0], [45.0, 90.0], [75.0, 90.0]])
+        self.assertGreater(frontality_score(kps), 0.9)
+
+    def test_frontality_collapses_for_a_profile(self):
+        # Head turned away: the eyes foreshorten towards each other and the
+        # nose swings out past the near one, so it is no longer equidistant.
+        kps = np.array([[40.0, 50.0], [55.0, 50.0], [62.0, 65.0], [58.0, 85.0], [64.0, 84.0]])
+        self.assertLess(frontality_score(kps), 0.5)
+
+    def test_frontality_survives_head_tilt(self):
+        # Same symmetric face, rotated — a ratio of distances is tilt-invariant.
+        kps = np.array([[50.0, 40.0], [50.0, 80.0], [70.0, 60.0], [90.0, 45.0], [90.0, 75.0]])
+        self.assertGreater(frontality_score(kps), 0.9)
+
+    def test_truncation_detects_a_face_clipped_by_the_frame(self):
+        self.assertAlmostEqual(truncation_score((0, 0, 100, 100), 1000, 1000), 0.0, places=3)
+        # Half the box hangs off the left edge.
+        self.assertAlmostEqual(truncation_score((-50, 0, 50, 100), 1000, 1000), 0.5, places=3)
+
+    def test_relative_size_is_resolution_independent(self):
+        # The same face, shot at two resolutions, scores the same.
+        small = relative_size_score((0, 0, 100, 100), 1000, 1000)
+        large = relative_size_score((0, 0, 500, 500), 5000, 5000)
+        self.assertAlmostEqual(small, large, places=5)
+
+
+class NewPersonBarTests(TestCase):
+    def setUp(self):
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        self.photo = Photo.objects.create(wedding=self.wedding, image="w/1/o/x.jpg")
+
+    def _face(self, **overrides):
+        defaults = dict(
+            photo=self.photo,
+            wedding=self.wedding,
+            bbox={"x1": 0, "y1": 0, "x2": 300, "y2": 300},
+            embedding=[0.0] * 512,
+            detection_score=0.9,
+            sharpness=0.2,
+            frontality=0.9,
+            truncation=0.0,
+            relative_size=0.1,
+        )
+        defaults.update(overrides)
+        return Face(**defaults)
+
+    def test_a_good_face_may_seed_a_person(self):
+        self.assertTrue(clears_new_person_bar(self._face()))
+
+    def test_blurry_face_is_rejected(self):
+        self.assertFalse(clears_new_person_bar(self._face(sharpness=0.001)))
+
+    def test_profile_face_is_rejected(self):
+        self.assertFalse(clears_new_person_bar(self._face(frontality=0.1)))
+
+    def test_clipped_face_is_rejected(self):
+        self.assertFalse(clears_new_person_bar(self._face(truncation=0.5)))
+
+    def test_tiny_face_is_rejected(self):
+        self.assertFalse(
+            clears_new_person_bar(
+                self._face(relative_size=0.001, bbox={"x1": 0, "y1": 0, "x2": 20, "y2": 20})
+            )
+        )
+
+
+@override_settings(FACE_MIN_PHOTOS_FOR_PUBLIC=2, FACE_PERSON_MIN_QUALITY=0.4)
+class PersonVisibilityTests(TestCase):
+    def setUp(self):
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+
+    def _person_with_faces(self, count, quality):
+        person = Person.objects.create(wedding=self.wedding)
+        for _ in range(count):
+            photo = Photo.objects.create(wedding=self.wedding, image="w/1/o/x.jpg")
+            Face.objects.create(
+                photo=photo,
+                wedding=self.wedding,
+                person=person,
+                bbox={"x1": 0, "y1": 0, "x2": 300, "y2": 300},
+                embedding=[0.0] * 512,
+                detection_score=0.9,
+                quality_score=quality,
+            )
+            PersonPhoto.objects.create(person=person, photo=photo)
+        return person
+
+    def test_person_in_a_single_photo_is_auto_hidden(self):
+        person = self._person_with_faces(1, quality=0.9)
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertTrue(person.auto_hidden)
+
+    def test_person_in_enough_photos_is_visible(self):
+        person = self._person_with_faces(3, quality=0.9)
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertFalse(person.auto_hidden)
+
+    def test_low_quality_person_is_auto_hidden(self):
+        person = self._person_with_faces(5, quality=0.1)
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertTrue(person.auto_hidden)
+
+    def test_representative_becomes_the_best_face(self):
+        person = self._person_with_faces(3, quality=0.5)
+        best = Face.objects.filter(person=person).last()
+        best.quality_score = 0.99
+        best.save(update_fields=["quality_score"])
+
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertEqual(person.representative_face_id, best.id)
+
+    def test_hand_picked_representative_survives_a_quality_pass(self):
+        person = self._person_with_faces(3, quality=0.5)
+        chosen = Face.objects.filter(person=person).first()
+        best = Face.objects.filter(person=person).last()
+        best.quality_score = 0.99
+        best.save(update_fields=["quality_score"])
+
+        person.representative_face = chosen
+        person.representative_locked = True
+        person.save(update_fields=["representative_face", "representative_locked"])
+
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertEqual(person.representative_face_id, chosen.id)
+        # Visibility still tracks the best face, not the displayed one.
+        self.assertAlmostEqual(person.quality_score, 0.99)
+
+
+    def test_auto_hidden_people_are_excluded_from_the_public_api(self):
+        visible = self._person_with_faces(3, quality=0.9)
+        self._person_with_faces(1, quality=0.9)  # only one photo -> hidden
+        refresh_people_visibility(self.wedding.id)
+
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        ids = [p["id"] for p in res.json()["people"]]
+        self.assertEqual(ids, [visible.id])
+
+    def test_photographer_can_override_an_auto_hidden_person(self):
+        person = self._person_with_faces(1, quality=0.9)
+        refresh_people_visibility(self.wedding.id)
+        person.refresh_from_db()
+        self.assertTrue(person.auto_hidden)
+
+        person.visibility = Person.VISIBILITY_SHOWN
+        person.save(update_fields=["visibility"])
+
+        # A later quality pass recomputes auto_hidden but must not undo the
+        # photographer's explicit decision.
+        refresh_people_visibility(self.wedding.id)
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertIn(person.id, [p["id"] for p in res.json()["people"]])
+
+    def test_photographer_can_hide_a_good_person(self):
+        person = self._person_with_faces(5, quality=0.9)
+        person.visibility = Person.VISIBILITY_HIDDEN
+        person.save(update_fields=["visibility"])
+        refresh_people_visibility(self.wedding.id)
+
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertNotIn(person.id, [p["id"] for p in res.json()["people"]])
+
+
+@override_settings(MEDIA_ROOT=tempfile.mkdtemp())
+class PhotographerIsolationTests(TestCase):
+    """A photographer gets the owner's toolset, but only over their own
+    galleries. Anything belonging to another studio must read as 404 — not
+    403, which would confirm the id exists."""
+
+    def setUp(self):
+        self.owner = AdminUser.objects.create_superuser(
+            email="owner@example.com", password="a-strong-password-123"
+        )
+        self.alice = AdminUser.objects.create_user(
+            email="alice@example.com", password="a-strong-password-123",
+            role=AdminUser.ROLE_PHOTOGRAPHER,
+        )
+        self.bob = AdminUser.objects.create_user(
+            email="bob@example.com", password="a-strong-password-123",
+            role=AdminUser.ROLE_PHOTOGRAPHER,
+        )
+        self.alice_wedding = Wedding.objects.create(
+            title="Nunta Alice", photographer_name="Alice", owner=self.alice
+        )
+        self.bob_wedding = Wedding.objects.create(
+            title="Nunta Bob", photographer_name="Bob", owner=self.bob
+        )
+
+    def test_photographer_only_lists_their_own_galleries(self):
+        self.client.force_login(self.alice)
+        res = self.client.get("/api/admin/weddings/")
+        self.assertEqual([w["id"] for w in res.json()], [self.alice_wedding.id])
+
+    def test_owner_lists_every_gallery(self):
+        self.client.force_login(self.owner)
+        res = self.client.get("/api/admin/weddings/")
+        ids = {w["id"] for w in res.json()}
+        self.assertEqual(ids, {self.alice_wedding.id, self.bob_wedding.id})
+
+    def test_photographer_cannot_read_another_gallery(self):
+        self.client.force_login(self.alice)
+        res = self.client.get(f"/api/admin/weddings/{self.bob_wedding.id}/")
+        self.assertEqual(res.status_code, 404)
+
+    def test_photographer_cannot_edit_another_gallery(self):
+        self.client.force_login(self.alice)
+        res = self.client.patch(
+            f"/api/admin/weddings/{self.bob_wedding.id}/",
+            {"title": "Furat"},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 404)
+        self.bob_wedding.refresh_from_db()
+        self.assertEqual(self.bob_wedding.title, "Nunta Bob")
+
+    def test_photographer_cannot_delete_another_gallery(self):
+        # 403 rather than the 404 used elsewhere: deletion is refused on role
+        # before any gallery is looked up, so a photographer gets the same
+        # answer for every id and still learns nothing about what exists.
+        self.client.force_login(self.alice)
+        res = self.client.delete(f"/api/admin/weddings/{self.bob_wedding.id}/")
+        self.assertEqual(res.status_code, 403)
+        self.assertTrue(Wedding.objects.filter(id=self.bob_wedding.id).exists())
+
+    def test_deletion_refusal_does_not_reveal_which_galleries_exist(self):
+        self.client.force_login(self.alice)
+        missing = self.client.delete("/api/admin/weddings/999999/")
+        existing = self.client.delete(f"/api/admin/weddings/{self.bob_wedding.id}/")
+        self.assertEqual(missing.status_code, existing.status_code)
+
+    def test_photographer_cannot_reach_another_gallerys_folder(self):
+        folder = Folder.objects.create(wedding=self.bob_wedding, title="Cununie")
+        self.client.force_login(self.alice)
+        self.assertEqual(self.client.get(f"/api/admin/folders/{folder.id}/").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/admin/folders/{folder.id}/").status_code, 404)
+
+    def test_photographer_cannot_reach_another_gallerys_person(self):
+        person = Person.objects.create(wedding=self.bob_wedding)
+        self.client.force_login(self.alice)
+        self.assertEqual(self.client.get(f"/api/admin/people/{person.id}/").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/admin/people/{person.id}/").status_code, 404)
+
+    def test_photographer_cannot_upload_into_another_gallery(self):
+        self.client.force_login(self.alice)
+        res = self.client.get(f"/api/admin/weddings/{self.bob_wedding.id}/photos/")
+        self.assertEqual(res.status_code, 404)
+
+    def test_created_gallery_belongs_to_its_creator(self):
+        # Creating costs one gallery from the account's allowance — see
+        # accounts.tests.WeddingAllowanceTests for that rule on its own.
+        self.alice.wedding_credits = 1
+        self.alice.save(update_fields=["wedding_credits"])
+        self.client.force_login(self.alice)
+        res = self.client.post(
+            "/api/admin/weddings/",
+            {"title": "Nouă", "photographer_name": "Alice"},
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(Wedding.objects.get(id=res.json()["id"]).owner_id, self.alice.id)
+
+
+class PeopleReorderTests(TestCase):
+    """Regression: annotating a queryset clears Meta.ordering, so the admin
+    list came back in insertion order and drag-and-drop looked like it never
+    saved even though the rows were written correctly."""
+
+    def setUp(self):
+        self.admin = AdminUser.objects.create_superuser(email="a@a.com", password="a-strong-password-123")
+        self.client.force_login(self.admin)
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        self.people = [Person.objects.create(wedding=self.wedding, order=i) for i in range(3)]
+
+    def _listed_ids(self):
+        res = self.client.get(f"/api/admin/weddings/{self.wedding.id}/people/")
+        return [p["id"] for p in res.json()]
+
+    def test_reordering_survives_a_refetch(self):
+        a, b, c = self.people
+        new_order = [c.id, a.id, b.id]
+
+        res = self.client.patch(
+            f"/api/admin/weddings/{self.wedding.id}/people/reorder/",
+            {"order": new_order},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual([p["id"] for p in res.json()], new_order)
+        self.assertEqual(self._listed_ids(), new_order)
+
+    def test_public_gallery_uses_the_chosen_order(self):
+        for person in self.people:
+            person.visibility = Person.VISIBILITY_SHOWN
+            person.save(update_fields=["visibility"])
+        a, b, c = self.people
+        new_order = [c.id, b.id, a.id]
+        self.client.patch(
+            f"/api/admin/weddings/{self.wedding.id}/people/reorder/",
+            {"order": new_order},
+            content_type="application/json",
+        )
+
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertEqual([p["id"] for p in res.json()["people"]], new_order)
+
+
+class HighlightsFolderTests(TestCase):
+    def test_new_wedding_gets_a_highlights_folder(self):
+        wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        highlights = wedding.folders.filter(kind=Folder.KIND_HIGHLIGHTS)
+        self.assertEqual(highlights.count(), 1)
+        self.assertTrue(highlights.first().is_highlights)
+
+    def test_highlights_is_listed_before_other_folders(self):
+        wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        Folder.objects.create(wedding=wedding, title="Cununie", order=0)
+        Folder.objects.create(wedding=wedding, title="Petrecere", order=1)
+
+        kinds = list(wedding.folders.values_list("kind", flat=True))
+        self.assertEqual(kinds[0], Folder.KIND_HIGHLIGHTS)
+
+
+class PersonCoverPhotoApiTests(TestCase):
+    def setUp(self):
+        self.admin = AdminUser.objects.create_superuser(email="a@a.com", password="a-strong-password-123")
+        self.client.force_login(self.admin)
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        self.person = Person.objects.create(wedding=self.wedding)
+        self.photos, self.faces = [], []
+        for _ in range(2):
+            photo = Photo.objects.create(wedding=self.wedding, image="w/1/o/x.jpg")
+            face = Face.objects.create(
+                photo=photo,
+                wedding=self.wedding,
+                person=self.person,
+                bbox={"x1": 0, "y1": 0, "x2": 300, "y2": 300},
+                embedding=[0.0] * 512,
+                detection_score=0.9,
+                quality_score=0.5,
+            )
+            PersonPhoto.objects.create(person=self.person, photo=photo)
+            self.photos.append(photo)
+            self.faces.append(face)
+
+    def test_admin_can_pick_the_cover_photo(self):
+        res = self.client.patch(
+            f"/api/admin/people/{self.person.id}/",
+            {"cover_photo": self.photos[1].id},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["cover_photo_id"], self.photos[1].id)
+        self.assertTrue(res.json()["representative_locked"])
+
+        self.person.refresh_from_db()
+        self.assertEqual(self.person.representative_face_id, self.faces[1].id)
+
+    def test_picking_a_photo_without_a_face_of_this_person_is_rejected(self):
+        other = Photo.objects.create(wedding=self.wedding, image="w/1/o/y.jpg")
+        res = self.client.patch(
+            f"/api/admin/people/{self.person.id}/",
+            {"cover_photo": other.id},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400)
+
+    def test_clearing_the_lock_hands_the_choice_back_to_the_quality_pass(self):
+        self.person.representative_face = self.faces[0]
+        self.person.representative_locked = True
+        self.person.save(update_fields=["representative_face", "representative_locked"])
+        self.faces[1].quality_score = 0.99
+        self.faces[1].save(update_fields=["quality_score"])
+
+        res = self.client.patch(
+            f"/api/admin/people/{self.person.id}/",
+            {"representative_locked": False},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+
+        self.person.refresh_from_db()
+        self.assertFalse(self.person.representative_locked)
+        self.assertEqual(self.person.representative_face_id, self.faces[1].id)
+
+class TarImportTests(TestCase):
+    """Photographers hand over `.tar`/`.tar.gz` as often as `.zip`."""
+
+    def _tar_bytes(self, compression=""):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode=f"w:{compression}") as tf:
+            for name, payload in (
+                ("poza1.jpg", b"fake-jpg"),
+                ("sub/poza2.png", b"fake-png"),
+                ("notite.txt", b"not an image"),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+        return buffer.getvalue()
+
+    def _run(self, filename, data):
+        wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+        job = ZipImportJob.objects.create(
+            wedding=wedding, zip_file=SimpleUploadedFile(filename, data)
+        )
+        import_zip_job.apply(args=(job.id,))
+        job.refresh_from_db()
+        return wedding, job
+
+    def test_plain_tar_extracts_images_only(self):
+        wedding, job = self._run("poze.tar", self._tar_bytes())
+        self.assertEqual(job.status, ZipImportJob.STATUS_DONE)
+        self.assertEqual(job.total_images, 2)
+        self.assertEqual(Photo.objects.filter(wedding=wedding).count(), 2)
+
+    def test_gzipped_tar_is_detected_by_content(self):
+        wedding, job = self._run("poze.tar.gz", self._tar_bytes("gz"))
+        self.assertEqual(job.status, ZipImportJob.STATUS_DONE)
+        self.assertEqual(Photo.objects.filter(wedding=wedding).count(), 2)
+
+
 class PublicApiTests(TestCase):
     def test_public_wedding_detail_by_slug(self):
         wedding = Wedding.objects.create(title="Ana & Ion", photographer_name="Foto SRL")
@@ -185,3 +624,166 @@ class PublicApiTests(TestCase):
     def test_public_wedding_not_found(self):
         res = self.client.get("/api/public/weddings/nu-exista/")
         self.assertEqual(res.status_code, 404)
+
+
+class GalleryExpiryTests(TestCase):
+    def setUp(self):
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+
+    def test_gallery_without_a_date_never_expires(self):
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertEqual(res.status_code, 200)
+
+    def test_future_date_is_still_available(self):
+        self.wedding.expires_at = timezone.localdate() + timedelta(days=1)
+        self.wedding.save(update_fields=["expires_at"])
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["wedding"]["expires_at"], str(self.wedding.expires_at))
+
+    def test_expired_gallery_is_gone_everywhere(self):
+        self.wedding.expires_at = timezone.localdate() - timedelta(days=1)
+        self.wedding.save(update_fields=["expires_at"])
+
+        for path in (
+            f"/api/public/weddings/{self.wedding.slug}/",
+            f"/api/public/weddings/{self.wedding.slug}/photos/",
+            f"/api/public/weddings/{self.wedding.slug}/photos/zip/",
+        ):
+            self.assertEqual(self.client.get(path).status_code, 410, path)
+
+    def test_expiry_is_inclusive_of_the_last_day(self):
+        self.wedding.expires_at = timezone.localdate()
+        self.wedding.save(update_fields=["expires_at"])
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertEqual(res.status_code, 200)
+
+
+class ReviewTests(TestCase):
+    def setUp(self):
+        self.admin = AdminUser.objects.create_superuser(email="a@a.com", password="pw")
+        self.wedding = Wedding.objects.create(title="Nunta", photographer_name="F")
+
+    def _post(self, **overrides):
+        payload = {
+            "author_name": "Ana",
+            "social_url": "https://instagram.com/ana",
+            "body": "A fost o nuntă superbă, mulțumim!",
+        }
+        payload.update(overrides)
+        return self.client.post(
+            f"/api/public/weddings/{self.wedding.slug}/reviews/",
+            payload,
+            content_type="application/json",
+        )
+
+    def test_guest_can_leave_a_review(self):
+        res = self._post()
+        self.assertEqual(res.status_code, 201, res.content)
+        review = Review.objects.get()
+        self.assertEqual(review.author_name, "Ana")
+        self.assertEqual(review.wedding_id, self.wedding.id)
+
+    def test_name_and_body_are_required(self):
+        self.assertEqual(self._post(author_name="  ").status_code, 400)
+        self.assertEqual(self._post(body="scurt").status_code, 400)
+
+    def test_social_link_is_optional(self):
+        self.assertEqual(self._post(social_url="").status_code, 201)
+
+    def test_reviews_are_not_exposed_to_guests(self):
+        self._post()
+        res = self.client.get(f"/api/public/weddings/{self.wedding.slug}/")
+        self.assertNotIn("reviews", res.json())
+
+    def test_photographer_reads_and_deletes_reviews(self):
+        self._post()
+        self.client.force_login(self.admin)
+
+        res = self.client.get(f"/api/admin/weddings/{self.wedding.id}/reviews/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 1)
+
+        review_id = res.json()[0]["id"]
+        self.assertEqual(self.client.delete(f"/api/admin/reviews/{review_id}/").status_code, 204)
+        self.assertEqual(Review.objects.count(), 0)
+
+    def test_reviews_of_another_studio_are_not_readable(self):
+        other = AdminUser.objects.create_user(
+            email="b@b.com", password="pw", role=AdminUser.ROLE_PHOTOGRAPHER
+        )
+        self._post()
+        self.client.force_login(other)
+        self.assertEqual(
+            self.client.get(f"/api/admin/weddings/{self.wedding.id}/reviews/").status_code, 404
+        )
+
+
+class OwnerOnlyControlsTests(TestCase):
+    """Expiry and deletion are commercial decisions, so they stay with the
+    studio owner even though the photographer manages everything else."""
+
+    def setUp(self):
+        self.owner = AdminUser.objects.create_superuser(email="owner@x.com", password="pw")
+        self.photographer = AdminUser.objects.create_user(
+            email="foto@x.com", password="pw", role=AdminUser.ROLE_PHOTOGRAPHER
+        )
+        self.wedding = Wedding.objects.create(
+            title="Nunta", photographer_name="F", owner=self.photographer
+        )
+
+    def test_new_gallery_expires_in_a_year_by_default(self):
+        expected = timezone.localdate() + timedelta(days=365)
+        self.assertEqual(self.wedding.expires_at, expected)
+
+    def test_explicit_expiry_is_kept(self):
+        chosen = timezone.localdate() + timedelta(days=30)
+        wedding = Wedding.objects.create(title="X", photographer_name="F", expires_at=chosen)
+        self.assertEqual(wedding.expires_at, chosen)
+
+    def test_owner_can_change_expiry(self):
+        self.client.force_login(self.owner)
+        new_date = timezone.localdate() + timedelta(days=800)
+        res = self.client.patch(
+            f"/api/admin/weddings/{self.wedding.id}/",
+            {"expires_at": str(new_date)},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.wedding.refresh_from_db()
+        self.assertEqual(self.wedding.expires_at, new_date)
+
+    def test_photographer_cannot_change_expiry(self):
+        self.client.force_login(self.photographer)
+        original = self.wedding.expires_at
+        res = self.client.patch(
+            f"/api/admin/weddings/{self.wedding.id}/",
+            {"expires_at": str(timezone.localdate() + timedelta(days=3000))},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.wedding.refresh_from_db()
+        self.assertEqual(self.wedding.expires_at, original)
+
+    def test_photographer_can_still_edit_the_rest(self):
+        self.client.force_login(self.photographer)
+        res = self.client.patch(
+            f"/api/admin/weddings/{self.wedding.id}/",
+            {"title": "Titlu nou"},
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.wedding.refresh_from_db()
+        self.assertEqual(self.wedding.title, "Titlu nou")
+
+    def test_owner_can_delete_a_gallery(self):
+        self.client.force_login(self.owner)
+        res = self.client.delete(f"/api/admin/weddings/{self.wedding.id}/")
+        self.assertEqual(res.status_code, 204)
+        self.assertFalse(Wedding.objects.filter(id=self.wedding.id).exists())
+
+    def test_photographer_cannot_delete_their_own_gallery(self):
+        self.client.force_login(self.photographer)
+        res = self.client.delete(f"/api/admin/weddings/{self.wedding.id}/")
+        self.assertEqual(res.status_code, 403)
+        self.assertTrue(Wedding.objects.filter(id=self.wedding.id).exists())

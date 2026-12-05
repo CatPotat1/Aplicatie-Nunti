@@ -35,7 +35,7 @@ export default function PhotoGrid({ photos, coverPhotoId, onSetCover }) {
               type="button"
               onClick={() => onSetCover(p.id)}
               className={`absolute bottom-0 left-0 right-0 py-1 text-[10.5px] opacity-0 transition-opacity group-hover:opacity-100 ${
-                coverPhotoId === p.id ? 'bg-gold text-white opacity-100' : 'bg-black/55 text-white'
+                coverPhotoId === p.id ? 'bg-gold text-on-ink opacity-100' : 'bg-black/55 text-white'
               }`}
             >
               {coverPhotoId === p.id ? 'Poză de copertă' : 'Setează ca copertă'}

@@ -63,12 +63,12 @@ export default function LoginPage() {
             />
           </label>
 
-          {error && <p className="text-sm text-red-700">{error}</p>}
+          {error && <p className="text-sm text-danger">{error}</p>}
 
           <button
             type="submit"
             disabled={submitting}
-            className="mt-2 rounded-md bg-ink py-3 text-sm text-white transition-opacity disabled:opacity-60"
+            className="mt-2 rounded-md bg-ink py-3 text-sm text-on-ink transition-opacity disabled:opacity-60"
           >
             {submitting ? 'Se autentifică...' : 'Intră în cont'}
           </button>

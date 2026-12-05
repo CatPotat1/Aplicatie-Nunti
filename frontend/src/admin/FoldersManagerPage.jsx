@@ -88,7 +88,7 @@ export default function FoldersManagerPage() {
   const hiddenCount = photos.length - visiblePhotos.length
 
   return (
-    <div className="min-h-screen bg-bg px-8 py-11 font-sans text-ink md:px-14">
+    <div className="min-h-screen bg-bg px-4 py-8 font-sans text-ink sm:px-8 md:px-14 md:py-11">
       <div className="mx-auto max-w-5xl">
         <AdminTopBar
           label={`Foldere · ${wedding?.title || ''}`}
@@ -97,7 +97,7 @@ export default function FoldersManagerPage() {
             <button
               type="button"
               onClick={() => setAddingFolder(true)}
-              className="rounded-md bg-ink px-5 py-3 text-sm text-white hover:opacity-90"
+              className="rounded-md bg-ink px-5 py-3 text-sm text-on-ink hover:opacity-90"
             >
               + Adaugă folder
             </button>
@@ -105,7 +105,7 @@ export default function FoldersManagerPage() {
         />
         {wedding && <WeddingSubNav weddingId={id} slug={wedding.slug} />}
 
-        {error && <p className="mb-4 text-sm text-red-700">{error}</p>}
+        {error && <p className="mb-4 text-sm text-danger">{error}</p>}
 
         <div className="mb-11 grid grid-cols-2 gap-4.5 sm:grid-cols-4">
           {folders.map((folder) => (
@@ -145,7 +145,7 @@ export default function FoldersManagerPage() {
                 className="rounded border border-border px-2.5 py-2 text-sm outline-none focus:border-gold"
               />
               <div className="flex gap-2">
-                <button type="submit" className="flex-1 rounded bg-ink py-1.5 text-xs text-white">
+                <button type="submit" className="flex-1 rounded bg-ink py-1.5 text-xs text-on-ink">
                   Salvează
                 </button>
                 <button
